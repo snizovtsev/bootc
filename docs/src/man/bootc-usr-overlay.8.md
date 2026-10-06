@@ -12,6 +12,9 @@ on reboot
 Adds a transient overlayfs on `/usr` that will be discarded on reboot. The
 overlayfs is read/write by default.
 
+For a writable composefs root that persists across reboots of one deployment,
+see `[root]` in [bootc-setup-root-conf(5)](bootc-setup-root-conf.5.md).
+
 ## USE CASES
 
 A common pattern is wanting to use tracing/debugging tools, such as
