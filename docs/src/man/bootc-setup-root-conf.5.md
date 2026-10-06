@@ -32,13 +32,26 @@ plain `dracut --force`; no `--include` flags are needed.
 
 ## `[root]`
 
-Controls the mount of the root (`/`) filesystem.
+The root filesystem is read-only by default. The `mount` setting controls
+the image filesystem, including `/usr`, `/opt`, `/srv` and any other paths
+without a separate mount.
 
-`transient` (boolean, default: `false`)
-  If `true`, the composefs root is wrapped in a tmpfs overlay before
-  switch-root.  All writes to `/` are discarded at the next reboot.
-  This is useful for kiosk or lab systems where runtime modifications
-  must never persist.
+- `none` (default) keeps the composefs image read-only.
+- `overlay` makes the root writable. Composefs stores changes in
+  `/sysroot/state/deploy/<digest>/root/upper` and uses the adjacent `work`
+  directory. Rebooting the same deployment preserves those changes.
+  A new deployment starts with a clean upper directory. Rolling back
+  restores the previous deployment's changes until garbage collection
+  removes that deployment.
+- `transient` adds a tmpfs layer. Changes disappear at reboot.
+
+The legacy `transient = true` setting selects `mount = "transient"` when
+`mount` is absent. A writable root allows local changes to override files
+from the verified image.
+
+By default, `/etc` and `/var` have separate mounts. Each deployment has its
+own `/etc` and bootc merges local changes forward during upgrades. All
+deployments share `/var`. A symlink into `/var` follows that shared lifetime.
 
 ## `[etc]`
 
@@ -47,16 +60,9 @@ Controls how `/etc` is mounted from the deployment state directory.
 `mount` (string)
   One of `"none"`, `"bind"` (default), `"overlay"`, or `"transient"`.
 
-  - `none` (alias `"root"`) — `/etc` is not remounted; the composefs image's
-    `/etc` is used directly and is read-only.  The system sees exactly the
-    `/etc` baked into the container image, with no per-deployment state
-    overlaid on top.  **This requires the OS and all services to work without
-    a writable `/etc`**: SSH host keys, `machine-id`, NetworkManager leases,
-    and similar files that are normally generated on first boot into the
-    deployment's writable `/etc` must either be baked into the image or
-    generated elsewhere (e.g. `/var`, systemd credentials).  This mode is
-    most useful in combination with `[root] transient = true`, where the
-    transient overlay already provides a writable surface over `/etc`.
+  - `none` (alias `"root"`) leaves `/etc` on the root filesystem. Its
+    writability and lifetime follow the root mount. With a read-only root,
+    provide required configuration in the image or through other mounts.
   - `bind` — `/etc` is bind-mounted from the deployment state directory,
     preserving persistent per-machine changes across reboots (the default
     ostree behaviour).
@@ -101,7 +107,15 @@ other tools that use overlayfs under `/var/lib/containers`.
 
 # EXAMPLES
 
-Default (all persistent, equivalent to an absent file):
+A writable root scoped to each deployment, with the default separate
+`/etc` and `/var` mounts:
+
+```toml
+[root]
+mount = "overlay"
+```
+
+Default read-only root with persistent configuration:
 
 ```toml
 [etc]

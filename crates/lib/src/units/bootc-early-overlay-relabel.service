@@ -1,5 +1,5 @@
 [Unit]
-Description=Fix SELinux labels on transient overlay mount points
+Description=Fix SELinux labels on writable overlay mount points
 Documentation=man:bootc(1)
 DefaultDependencies=no
 ConditionSecurity=selinux

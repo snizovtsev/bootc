@@ -96,6 +96,15 @@ this way for example.
 An optional integration that package managers can do is to detect this transient overlay
 situation and inform the user that the changes will be ephemeral.
 
+## Deployment-scoped changes
+
+On composefs systems, image authors can set `mount = "overlay"` in the
+`[root]` section of [setup-root-conf.toml](man/bootc-setup-root-conf.5.md)
+and rebuild the initramfs. Packages can then write to `/usr`, `/opt` and
+`/srv` in one layer that survives reboots of that deployment. Package
+databases and other files under a shared `/var` outlive the deployment.
+Keep this in mind when choosing where to store package metadata.
+
 ## Persistent changes
 
 A bootc system by default *does* have a writable, persistent data store that holds

@@ -356,8 +356,12 @@ pub(crate) fn remove_staged_deployment() -> Result<()> {
 }
 
 pub(crate) fn composefs_usr_overlay(access_mode: FilesystemOverlayAccessMode) -> Result<()> {
-    let status = get_usr_overlay_status()?;
-    if status.is_some() {
+    if let Some(status) = get_usr_overlay_status()? {
+        anyhow::ensure!(
+            status.persistence == FilesystemOverlayPersistence::Transient
+                && status.access_mode == access_mode,
+            "/usr already has a {status} overlay"
+        );
         println!("An overlayfs is already mounted on /usr");
         return Ok(());
     }
@@ -385,20 +389,32 @@ pub(crate) fn get_usr_overlay_status() -> Result<Option<FilesystemOverlay>> {
         .context("Failed to get mount details for /usr")?
         .ok_or_else(|| anyhow::anyhow!("Failed to get mountinfo"))?;
 
-    if is_usr_mounted {
-        let st =
-            rustix::fs::fstatvfs(usr.as_fd()).context("Failed to get filesystem info for /usr")?;
-        let permissions = if st.f_flag.contains(StatVfsMountFlags::RDONLY) {
-            FilesystemOverlayAccessMode::ReadOnly
-        } else {
-            FilesystemOverlayAccessMode::ReadWrite
-        };
-        // For the composefs backend, assume the /usr overlay is always transient.
-        Ok(Some(FilesystemOverlay {
-            access_mode: permissions,
-            persistence: FilesystemOverlayPersistence::Transient,
-        }))
+    let st = rustix::fs::fstatvfs(usr.as_fd()).context("Failed to get filesystem info for /usr")?;
+    let read_only = st.f_flag.contains(StatVfsMountFlags::RDONLY);
+    let persistence = if is_usr_mounted {
+        // The runtime usr-overlay command always uses tmpfs.
+        FilesystemOverlayPersistence::Transient
+    } else if read_only {
+        return Ok(None);
     } else {
-        Ok(None)
-    }
+        // A writable composefs root supplies /usr directly. Only tmpfs
+        // roots have the transient source prefix.
+        let Some(booted) = super::status::composefs_booted()? else {
+            return Ok(None);
+        };
+        if booted.is_transient {
+            FilesystemOverlayPersistence::Transient
+        } else {
+            FilesystemOverlayPersistence::Persistent
+        }
+    };
+    let access_mode = if read_only {
+        FilesystemOverlayAccessMode::ReadOnly
+    } else {
+        FilesystemOverlayAccessMode::ReadWrite
+    };
+    Ok(Some(FilesystemOverlay {
+        access_mode,
+        persistence,
+    }))
 }

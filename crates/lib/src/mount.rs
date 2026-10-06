@@ -236,9 +236,8 @@ enum DeploymentState {
     },
 }
 
-/// Mount `/etc` and `/var` as the composefs initramfs does at boot, honoring
-/// the image's setup-root configuration (for example a transient `/etc`).
-fn mount_composefs_state(root: &Dir, state: &Dir) -> Result<()> {
+/// Read the configuration from the target image, independent of the running host.
+pub(crate) fn composefs_root_config(root: &Dir) -> Result<SetupRootConfig> {
     let config_path = SETUP_ROOT_CONF_PATH.trim_start_matches('/');
     let config: SetupRootConfig = root
         .read_to_string_optional(config_path)
@@ -247,6 +246,13 @@ fn mount_composefs_state(root: &Dir, state: &Dir) -> Result<()> {
         .transpose()
         .with_context(|| format!("Parsing {SETUP_ROOT_CONF_PATH}"))?
         .unwrap_or_default();
+    Ok(config)
+}
+
+/// Mount `/etc` and `/var` as the composefs initramfs does at boot, honoring
+/// the image's setup-root configuration (for example a transient `/etc`).
+fn mount_composefs_state(root: &Dir, state: &Dir) -> Result<()> {
+    let config = composefs_root_config(root)?;
     mount_subdir(root, state, ETC, config.etc, MountType::Bind)?;
     mount_subdir(root, state, VAR, config.var, MountType::Bind)?;
     Ok(())

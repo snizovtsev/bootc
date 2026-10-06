@@ -21,7 +21,7 @@ const MULTI_USER_TARGET: &str = "multi-user.target";
 const EDIT_UNIT: &str = "bootc-fstab-edit.service";
 const FSTAB_ANACONDA_STAMP: &str = "Created by anaconda";
 pub(crate) const BOOTC_EDITED_STAMP: &str = "Updated by bootc-fstab-edit.service";
-const TRANSIENT_RELABEL_UNIT: &str = "bootc-early-overlay-relabel.service";
+const OVERLAY_RELABEL_UNIT: &str = "bootc-early-overlay-relabel.service";
 const SYSINIT_TARGET: &str = "sysinit.target";
 const SHADOW_SYNC_UNIT: &str = "bootc-sysusers-shadow-sync.service";
 const EARLY_TMPFILES_UNIT: &str = "bootc-early-tmpfiles.service";
@@ -131,10 +131,10 @@ pub(crate) fn generator(root: &Dir, unit_dir: &Dir) -> Result<()> {
             .is_some_and(|s| s.starts_with("composefs:"));
     let is_ostree = root.try_exists(OSTREE_BOOTED)?;
 
-    // === Relabel unit: runs for transient composefs boots (native or ostree) ===
+    // === Relabel writable composefs overlays after policy load ===
     // Must be before the ostree-booted guard because native composefs boots do
-    // not write /run/ostree-booted, but still need the relabel unit when any
-    // transient overlay is active.
+    // not write /run/ostree-booted, but still need the relabel unit when a
+    // writable overlay is active.
     //
     // Two triggering conditions, detected independently:
     //
@@ -142,21 +142,15 @@ pub(crate) fn generator(root: &Dir, unit_dir: &Dir) -> Result<()> {
     //    "transient:composefs=<digest>" in /proc/self/mountinfo.  Detected
     //    via root_is_transient above.
     //
-    // 2. Transient /etc: this is mounted by bootc-root-setup.service
-    //    which runs *after* the generator, so fstatvfs would see the read-only
-    //    composefs at generator time.  Read setup-root-conf.toml directly from
-    //    the booted image instead.
+    // 2. A persistent root or transient /etc also needs relabeling.
+    // The generator can run in a read-only mount namespace.
     if is_composefs {
-        let submounts_are_transient = bootc_initramfs_setup::config_has_transient_submounts(
-            std::path::Path::new(bootc_initramfs_setup::SETUP_ROOT_CONF_PATH),
-        );
-        if root_is_transient || submounts_are_transient {
-            tracing::debug!(
-                root_is_transient,
-                submounts_are_transient,
-                "Transient overlay detected; generating relabel unit"
-            );
-            generate_transient_overlay_relabel(unit_dir)?;
+        let configured = bootc_initramfs_setup::config_needs_overlay_relabel(std::path::Path::new(
+            bootc_initramfs_setup::SETUP_ROOT_CONF_PATH,
+        ));
+        if root_is_transient || configured {
+            tracing::debug!("Generating overlay relabel unit");
+            generate_overlay_relabel(unit_dir)?;
         }
     }
 
@@ -328,28 +322,23 @@ fn generate_early_tmpfiles(unit_dir: &Dir) -> Result<()> {
     Ok(())
 }
 
-/// Generate a oneshot service that relabels the transient overlay inode
-/// after SELinux policy loads, fixing the tmpfs_t label SELinux assigns to
-/// overlay upper-dir inodes at policy-load time.
-fn generate_transient_overlay_relabel(unit_dir: &Dir) -> Result<()> {
+/// Relabel writable overlay roots after SELinux policy loads.
+fn generate_overlay_relabel(unit_dir: &Dir) -> Result<()> {
     unit_dir.atomic_write(
-        TRANSIENT_RELABEL_UNIT,
+        OVERLAY_RELABEL_UNIT,
         include_str!("units/bootc-early-overlay-relabel.service"),
     )?;
     let wants = format!("{SYSINIT_TARGET}.wants");
     unit_dir.create_dir_all(&wants)?;
     unit_dir.symlink(
-        &format!("../{TRANSIENT_RELABEL_UNIT}"),
-        &format!("{wants}/{TRANSIENT_RELABEL_UNIT}"),
+        &format!("../{OVERLAY_RELABEL_UNIT}"),
+        &format!("{wants}/{OVERLAY_RELABEL_UNIT}"),
     )?;
     Ok(())
 }
 
-/// Relabel transient overlay mount point inodes using the running SELinux policy.
-/// Called by the generated bootc-early-overlay-relabel.service oneshot to fix
-/// the tmpfs_t label that fs_use_trans assigns to overlay upper-dir inodes at
-/// policy-load time.  Each of /, /etc, /var is relabelled iff it is a writable
-/// overlayfs (i.e. a transient overlay, not the read-only composefs).
+/// Apply the mount point label to the upper directory of each writable
+/// overlay. Its initial label can come from tmpfs or deployment storage.
 pub(crate) fn relabel_overlay_mountpoints() -> Result<()> {
     let policy = ostree::SePolicy::new(&gio::File::for_path("/"), gio::Cancellable::NONE)
         .context("Loading SELinux policy")?;
@@ -562,22 +551,22 @@ mod tests {
         }
 
         #[test]
-        fn test_transient_overlay_relabel_generated() -> Result<()> {
+        fn test_overlay_relabel_generated() -> Result<()> {
             let tempdir = fixture()?;
             let unit_dir = &tempdir.open_dir("run/systemd/system")?;
 
-            // We can't fake fstatfs or findmnt, so call generate_transient_overlay_relabel directly.
-            generate_transient_overlay_relabel(unit_dir)?;
+            // We can't fake fstatfs or findmnt, so call generate_overlay_relabel directly.
+            generate_overlay_relabel(unit_dir)?;
 
             // The unit file must exist
-            assert!(unit_dir.try_exists(TRANSIENT_RELABEL_UNIT)?);
+            assert!(unit_dir.try_exists(OVERLAY_RELABEL_UNIT)?);
             // The symlink in sysinit.target.wants must point at the generated unit
             let wants = format!("{SYSINIT_TARGET}.wants");
-            let link = unit_dir.read_link_contents(format!("{wants}/{TRANSIENT_RELABEL_UNIT}"))?;
+            let link = unit_dir.read_link_contents(format!("{wants}/{OVERLAY_RELABEL_UNIT}"))?;
             let link: camino::Utf8PathBuf = link.try_into().unwrap();
-            assert_eq!(link, format!("../{TRANSIENT_RELABEL_UNIT}"));
+            assert_eq!(link, format!("../{OVERLAY_RELABEL_UNIT}"));
             // The unit must invoke bootc internals relabel-overlay-mountpoints
-            let content = unit_dir.read_to_string(TRANSIENT_RELABEL_UNIT)?;
+            let content = unit_dir.read_to_string(OVERLAY_RELABEL_UNIT)?;
             assert!(
                 content.contains("ExecStart=bootc internals relabel-overlay-mountpoints"),
                 "unexpected unit content: {content}"
@@ -587,21 +576,21 @@ mod tests {
         }
 
         #[test]
-        fn test_transient_overlay_relabel_idempotent() -> Result<()> {
+        fn test_overlay_relabel_idempotent() -> Result<()> {
             let tempdir = fixture()?;
             let unit_dir = &tempdir.open_dir("run/systemd/system")?;
 
-            // Calling generate_transient_overlay_relabel twice must succeed
-            generate_transient_overlay_relabel(unit_dir)?;
+            // Calling generate_overlay_relabel twice must succeed
+            generate_overlay_relabel(unit_dir)?;
             // Second call: atomic_write overwrites the unit file; symlink already exists
             // (symlink won't be re-created because the dir already contains it).
             // The test just checks the call doesn't error.
             // We need to remove the old symlink first (same as how enable_unit does it).
             let wants = format!("{SYSINIT_TARGET}.wants");
-            unit_dir.remove_file_optional(format!("{wants}/{TRANSIENT_RELABEL_UNIT}"))?;
-            generate_transient_overlay_relabel(unit_dir)?;
+            unit_dir.remove_file_optional(format!("{wants}/{OVERLAY_RELABEL_UNIT}"))?;
+            generate_overlay_relabel(unit_dir)?;
 
-            assert!(unit_dir.try_exists(TRANSIENT_RELABEL_UNIT)?);
+            assert!(unit_dir.try_exists(OVERLAY_RELABEL_UNIT)?);
 
             Ok(())
         }

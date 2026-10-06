@@ -107,12 +107,6 @@ pub enum MountType {
     Transient,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq)]
-struct RootConfig {
-    #[serde(default)]
-    transient: bool,
-}
-
 /// Configuration for mount operations
 #[derive(Debug, Default, Deserialize, PartialEq)]
 pub struct MountConfig {
@@ -133,20 +127,25 @@ pub struct Config {
     #[serde(default)]
     pub var: MountConfig,
     #[serde(default)]
-    root: RootConfig,
+    root: MountConfig,
+}
+
+impl MountConfig {
+    fn mount_type(&self, default: MountType) -> MountType {
+        self.mount.unwrap_or(if self.transient {
+            MountType::Transient
+        } else {
+            default
+        })
+    }
 }
 
 /// Default path to the setup-root configuration file, relative to the booted root.
 pub const SETUP_ROOT_CONF_PATH: &str = "/usr/lib/composefs/setup-root-conf.toml";
 
-/// Returns `true` if the configuration at `path` requests a transient `/etc`
-/// overlay.  Used by the systemd generator to decide whether to emit the
-/// SELinux relabel unit *before* those mounts exist (the generator runs before
-/// `local-fs.target`).
-///
-/// Returns `false` if the file is absent or unreadable (safe default: no unit
-/// emitted for non-transient systems).
-pub fn config_has_transient_submounts(path: &std::path::Path) -> bool {
+/// Whether to relabel an overlay root inode after SELinux policy load.
+/// The generator may see a read-only view of the mounted root.
+pub fn config_needs_overlay_relabel(path: &Path) -> bool {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
@@ -161,12 +160,8 @@ pub fn config_has_transient_submounts(path: &std::path::Path) -> bool {
             return false;
         }
     };
-    // Only /etc overlay triggers the relabel unit.
-    let is_transient = |mc: &MountConfig| match mc.mount {
-        Some(mt) => mt == MountType::Transient,
-        None => mc.transient,
-    };
-    is_transient(&config.etc)
+    config.root.mount_type(MountType::None) == MountType::Overlay
+        || config.etc.mount_type(MountType::Bind) == MountType::Transient
 }
 
 /// Command-line arguments
@@ -269,6 +264,13 @@ fn mount_tmpfs_for_overlay() -> Result<OwnedFd> {
     )?)
 }
 
+/// Shared upper/work layout for both composefs and standalone overlays.
+fn overlay_dirs(state: impl AsFd, upper_mode: Mode) -> Result<(OwnedFd, OwnedFd)> {
+    let upper = ensure_dir(&state, "upper", Some(upper_mode))?;
+    let work = ensure_dir(&state, "work", Some(0o700.into()))?;
+    Ok((upper, work))
+}
+
 /// Build an overlayfs fsmount fd from an existing state dir (upper+work).
 /// The merged view takes its dir metadata from the upper, hence the explicit
 /// upper mode. The work dir is kernel-internal; 0700 is fine.
@@ -280,8 +282,7 @@ fn build_overlay_fd(
     upper_mode: rustix::fs::Mode,
     mount_attr_flags: Option<MountAttrFlags>,
 ) -> Result<OwnedFd> {
-    let upper = ensure_dir(state.as_fd(), "upper", Some(upper_mode))?;
-    let work = ensure_dir(state.as_fd(), "work", Some(0o700.into()))?;
+    let (upper, work) = overlay_dirs(state, upper_mode)?;
 
     let overlayfs = FsHandle::open("overlay")?;
     fsconfig_set_string(overlayfs.as_fd(), "source", source)?;
@@ -382,6 +383,26 @@ pub fn mount_composefs_image(
     name: &str,
     allow_missing_fsverity: bool,
 ) -> Result<OwnedFd> {
+    mount_image(sysroot, name, allow_missing_fsverity, false)
+}
+
+fn persistent_root_options(sysroot: &OwnedFd, digest: &str) -> Result<MountOptions> {
+    let state = open_dir(open_dir(sysroot, "state/deploy")?, digest)?;
+    let root = ensure_dir(state, "root", None)?;
+    let (upper, work) = overlay_dirs(root, 0o755.into())?;
+    let mut options = MountOptions::default();
+    options.set_overlay(upper, work).set_read_write(true);
+    Ok(options)
+}
+
+// Only boot uses the writable view. Install, merge and inspection callers
+// always need the pristine image, even when booting with a persistent root.
+fn mount_image(
+    sysroot: &OwnedFd,
+    name: &str,
+    allow_missing_fsverity: bool,
+    persistent: bool,
+) -> Result<OwnedFd> {
     let digest = Sha512HashValue::from_hex(name).context("Parsing composefs digest")?;
     // Use open_upgrade to handle upgrades from older composefs-rs versions
     // that lack meta.json: it infers the algorithm and verity mode from
@@ -400,18 +421,29 @@ pub fn mount_composefs_image(
         VerityState::Enabled
     };
     repo.set_integrity_policy(IntegrityPolicy::Explicit(verity))?;
+    let explain_verity = |error: anyhow::Error| {
+        if !allow_missing_fsverity && is_fsverity_unsupported(&error) {
+            error.context(STRICT_BOOT_WITHOUT_FSVERITY_HELP)
+        } else {
+            error
+        }
+    };
+    let options = if persistent {
+        // Check the candidate before touching deployment state. A missing
+        // image may have no state directory and must allow fallback.
+        repo.open_digest(&digest).map_err(explain_verity)?;
+        persistent_root_options(sysroot, &digest.to_hex())?
+    } else {
+        MountOptions::default()
+    };
     // mount_digest only ever looks at images/<digest>, never at named refs.
     let rootfs = repo
-        .mount_digest(&digest, &MountOptions::default())
-        .map_err(|error| {
-            if !allow_missing_fsverity && is_fsverity_unsupported(&error) {
-                error.context(STRICT_BOOT_WITHOUT_FSVERITY_HELP)
-            } else {
-                error
-            }
-        })?;
+        .mount_digest(&digest, &options)
+        .map_err(explain_verity)?;
 
-    set_mount_readonly(&rootfs)?;
+    if !options.read_write() {
+        set_mount_readonly(&rootfs)?;
+    }
 
     Ok(rootfs)
 }
@@ -486,6 +518,7 @@ fn mount_composefs_candidate(
     sysroot: &OwnedFd,
     candidate: &ComposefsCmdline<Sha512HashValue>,
     allow_missing_fsverity: bool,
+    persistent: bool,
 ) -> Result<Option<OwnedFd>> {
     // A candidate must not relax the fs-verity policy selected for this boot.
     if candidate.is_insecure() && !allow_missing_fsverity {
@@ -494,10 +527,11 @@ fn mount_composefs_candidate(
         );
     }
 
-    match mount_composefs_image(
+    match mount_image(
         sysroot,
         &candidate.digest().to_hex(),
         allow_missing_fsverity,
+        persistent,
     ) {
         Ok(rootfs) => Ok(Some(rootfs)),
         Err(error) if error.downcast_ref::<ImageNotFound>().is_some() => Ok(None),
@@ -514,14 +548,7 @@ pub fn mount_subdir(
     config: MountConfig,
     default: MountType,
 ) -> Result<()> {
-    let mount_type = match config.mount {
-        Some(mt) => mt,
-        None => match config.transient {
-            true => MountType::Transient,
-            false => default,
-        },
-    };
-
+    let mount_type = config.mount_type(default);
     match mount_type {
         MountType::None => Ok(()),
         MountType::Bind => Ok(mount_at_wrapper(
@@ -574,11 +601,27 @@ pub fn gpt_workaround() -> Result<()> {
 /// Sets up /sysroot for switch-root
 #[context("Setting up /sysroot")]
 pub fn setup_root(args: Args) -> Result<()> {
-    let config = match std::fs::read_to_string(args.config) {
+    let config = match std::fs::read_to_string(&args.config) {
         Ok(text) => toml::from_str(&text)?,
         Err(err) if err.kind() == ErrorKind::NotFound => Config::default(),
         Err(err) => Err(err)?,
     };
+
+    setup_root_with_config(args, config)
+}
+
+/// Assemble a root with the target deployment's configuration during soft reboot.
+pub fn setup_root_with_config(args: Args, config: Config) -> Result<()> {
+    let root_mount = config.root.mount_type(MountType::None);
+    anyhow::ensure!(
+        root_mount != MountType::Bind,
+        "Cannot bind mount the composefs root"
+    );
+    let persistent = root_mount == MountType::Overlay;
+    anyhow::ensure!(
+        !persistent || args.root_fs.is_none(),
+        "Persistent root requires a composefs image"
+    );
 
     let sysroot = open_dir(CWD, &args.sysroot)
         .with_context(|| format!("Failed to open sysroot {:?}", args.sysroot))?;
@@ -630,7 +673,7 @@ pub fn setup_root(args: Args) -> Result<()> {
             candidates[0].clone(),
         ),
         None => select_composefs_candidate(&candidates, |candidate| {
-            mount_composefs_candidate(&sysroot, candidate, allow_missing_fsverity)
+            mount_composefs_candidate(&sysroot, candidate, allow_missing_fsverity, persistent)
         })?,
     };
 
@@ -658,7 +701,7 @@ pub fn setup_root(args: Args) -> Result<()> {
     //
     // `new_root` always refers to the composefs fd; mounting via it after the
     // overlay is in place would land in the hidden lower layer.
-    let transient_overlay_fd: Option<OwnedFd> = if config.root.transient {
+    let transient_overlay_fd: Option<OwnedFd> = if root_mount == MountType::Transient {
         let overlay_fd = overlay_transient(
             &new_root,
             &format!("transient:composefs={}", composefs_info.digest().to_hex()),
@@ -776,6 +819,8 @@ mod tests {
         );
 
         let missing = Sha512HashValue::EMPTY.to_hex();
+        let error = mount_image(&sysroot, &missing, false, true).unwrap_err();
+        assert!(error.downcast_ref::<ImageNotFound>().is_some(), "{error:#}");
         let error = mount_composefs_image(&sysroot, &missing, false).unwrap_err();
         assert!(error.downcast_ref::<ImageNotFound>().is_some(), "{error:#}");
         Ok(())
@@ -799,7 +844,7 @@ mod tests {
                     mount: None,
                     transient: false
                 },
-                root: RootConfig { transient: false },
+                root: MountConfig::default(),
             }
         );
     }
@@ -832,9 +877,56 @@ mod tests {
     }
 
     #[test]
-    fn test_root_transient() {
-        let config = parse("[root]\ntransient = true");
-        assert_eq!(config.root.transient, true);
+    fn test_root_mount() {
+        for (settings, expected) in [
+            ("", MountType::None),
+            ("transient = true", MountType::Transient),
+            ("mount = 'transient'", MountType::Transient),
+            ("mount = 'overlay'", MountType::Overlay),
+            ("mount = 'none'\ntransient = true", MountType::None),
+        ] {
+            let config = parse(&format!("[root]\n{settings}"));
+            assert_eq!(
+                config.root.mount_type(MountType::None),
+                expected,
+                "{settings}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_persistent_root_options() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let sysroot: OwnedFd = File::open(tmp.path())?.into();
+        for name in ["first", "second"] {
+            fs::create_dir_all(tmp.path().join("state/deploy").join(name))?;
+            let options = persistent_root_options(&sysroot, name)?;
+            assert!(options.read_write() && options.has_overlay());
+            let root = tmp.path().join("state/deploy").join(name).join("root");
+            assert!(root.join("work").is_dir());
+            let marker = root.join("upper/marker");
+            assert!(!marker.exists());
+            fs::write(&marker, name)?;
+            persistent_root_options(&sysroot, name)?;
+            assert_eq!(fs::read_to_string(marker)?, name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_overlay_relabel_config() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("setup-root-conf.toml");
+        for (text, expected) in [
+            ("", false),
+            ("[root]\nmount = 'overlay'", true),
+            ("[etc]\ntransient = true", true),
+            ("[etc]\nmount = 'bind'\ntransient = true", false),
+        ] {
+            fs::write(&path, text)?;
+            assert_eq!(config_needs_overlay_relabel(&path), expected, "{text}");
+        }
+        Ok(())
     }
 
     #[test]

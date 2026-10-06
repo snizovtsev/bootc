@@ -7,7 +7,7 @@ use crate::{
     store::{BootedComposefs, Storage},
 };
 use anyhow::{Context, Result};
-use bootc_initramfs_setup::setup_root;
+use bootc_initramfs_setup::{mount_composefs_image, setup_root_with_config};
 use bootc_mount::{PID1, bind_mount_from_pidns};
 use camino::Utf8Path;
 use cap_std_ext::cap_std::ambient_authority;
@@ -131,7 +131,16 @@ pub(crate) async fn prepare_soft_reboot_composefs(
         target: Some(NEXTROOT.into()),
     };
 
-    setup_root(args)?;
+    // Unlike a cold boot there is no initramfs with the target's configuration.
+    let config = {
+        let image = mount_composefs_image(
+            &storage.physical_root.reopen_as_ownedfd()?,
+            deployment_id,
+            booted_cfs.cmdline.allow_missing_fsverity,
+        )?;
+        crate::mount::composefs_root_config(&Dir::reopen_dir(&image)?)?
+    };
+    setup_root_with_config(args, config)?;
 
     println!("Soft reboot setup complete");
 
