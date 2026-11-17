@@ -314,6 +314,13 @@ check:
   - dosfstools
   test: nu booted/test-install-bcachefs-multi-device.nu
 
+/test-69-install-zfs:
+  summary: Test install to-filesystem on a ZFS root
+  duration: 30m
+  require:
+  - dosfstools
+  test: nu booted/test-install-zfs.nu
+
 /test-71-selinux-install-t-error:
   summary: Verify bootc explains a failure to enter install_t and logs it to the journal
   duration: 10m
